@@ -35,4 +35,14 @@ python3 tests/e2e.py build/hemowire
 - If an AI tool wrote a good part of a change, say so in the pull request. You are still responsible for it.
 - Add a line to `CHANGELOG.md` when users will notice the change.
 
+## Review
+
+Work in a fork and open a pull request against `main`. It is merged when:
+
+- a [code owner](.github/CODEOWNERS) has approved the latest version. New commits need a new approval
+- the checks pass on macOS and Linux, and every commit is signed off
+- every review comment is settled
+
+## Versions
+
 Versions follow [Semantic Versioning](https://semver.org). Before 1.0, a minor version may break things, and the changelog says so.

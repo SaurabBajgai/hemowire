@@ -1,0 +1,6 @@
+# Every pull request needs an approval from an owner listed here.
+# To add one, give them write access first: GitHub ignores owners without it.
+# The last matching line wins, so an area can get its own owners below, such as:
+#   /src/web.blood  @SaurabBajgai @someone
+
+*  @SaurabBajgai
