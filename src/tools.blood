@@ -1,0 +1,85 @@
+// SPDX-License-Identifier: Apache-2.0
+/// The commands for looking at, making and sending messages by hand.
+namespace hemowire
+
+/// Splits a text file into messages. Each starts at a line that begins with `MSH`.
+pub fn split_messages(text: str) -> Vec<str> {
+    let found: Vec<str> = []
+    for line in text.replace("\r\n", "\n").replace("\r", "\n").split("\n") {
+        if line.trim().is_empty() { continue }
+        if line.starts_with("MSH") { found.push("") }
+        if found.is_empty() { continue }
+        let last = found.len() - 1
+        found[last].push("$line\r")
+    }
+    found
+}
+
+/// One message as readable lines: path, then value.
+pub fn describe(msg: hl7_v2.Message) -> str {
+    let out = ""
+    let seen: Map<str, u64> = Map.new()
+    for seg in msg.segments {
+        let id = seg.id_str()
+        let nth = (seen.lookup(id) ?? 0) + 1
+        seen.insert(id.clone(), nth)
+        let place = if nth == 1 { id.clone() } else { "$id[$nth]" }
+        out.push("$place\n")
+        for f in 1..=seg.fields.len() {
+            let value = seg.field_raw(f, msg.encoding)
+            if !value.is_empty() { out.push("  $place-$f  $value\n") }
+        }
+    }
+    out
+}
+
+priv fn read_messages(path: str) -> Vec<str> needs { std.sys.Fs } fails { StartError } {
+    let text = std.sys.Fs.read_text(path) catch { _ => fail StartError { message: "could not read '$path' as UTF-8 text" } }
+    let found = split_messages(text)
+    if found.is_empty() { fail StartError { message: "'$path' has no line that starts with MSH" } }
+    found
+}
+
+pub fn view_file(path: str) needs { std.sys.Fs, std.sys.Stdio } fails { StartError, std.sys.IoError } {
+    for text in read_messages(path)? {
+        let msg = hl7_v2.parse_hl7(text) catch { e => fail StartError { message: e.format() } }
+        std.sys.Stdio.write_out("${describe(msg)}\n")?
+    }
+}
+
+pub fn send_file_to(path: str, address: str) needs { std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { StartError, std.sys.IoError } {
+    let found = read_messages(path)?
+    let addr = std.sys.SocketAddr.parse(address) catch { _ => fail StartError { message: "'$address' is not an ip:port address" } }
+    let fd = std.sys.Net.connect(addr, .Some(std.os.Timespec { sec: 10, nsec: 0 })) catch {
+        e => fail StartError { message: "could not connect to $address: ${e.kind}" },
+    }
+    defer std.sys.Net.close_quiet(move fd)
+    let poller = watch(fd)?
+    defer unwatch(mut poller)
+    let started = now_ms()
+    for i in 0..found.len() {
+        let msg = hl7_v2.parse_hl7(found[i]) catch { e => fail StartError { message: "message ${i + 1}: ${e.format()}" } }
+        match exchange(fd, mut poller, found[i], summarize(msg).control_id)? {
+            .Delivered => {},
+            .Retry(why) | .Refused(why) => fail StartError { message: "message ${i + 1} of ${found.len()}: $why" },
+        }
+    }
+    std.sys.Stdio.write_out("${found.len()} message(s) acknowledged in ${now_ms() - started} ms\n")?
+}
+
+/// Made-up message number `n`. Every patient is called ZZTEST, a surname reserved here for tests.
+pub fn sample_message(n: u64) -> str {
+    let given = ["ALPHA", "BRAVO", "CHARLIE", "DELTA", "ECHO"][n % 5].clone()
+    let sex = if n % 2 == 0 { "F" } else { "M" }
+    let patient = "PID|1||TEST-$n^^^DEMO^MR||ZZTEST^$given||19${50 + n % 50}0101|$sex\r"
+    match n % 3 {
+        0 => "MSH|^~\\&|PAS|DEMO|HEMOWIRE|DEMO|20270101120000||ADT^A01|DEMO-$n|T|2.5.1\rEVN|A01|20270101120000\r${patient}PV1|1|I|WARD1^BED${n % 20 + 1}\r",
+        1 => "MSH|^~\\&|LAB|DEMO|HEMOWIRE|DEMO|20270101120000||ORU^R01|DEMO-$n|T|2.5.1\r${patient}OBR|1|REQ-$n|LAB-$n|718-7^Hemoglobin^LN\rOBX|1|NM|718-7^Hemoglobin^LN||${120 + n % 40}|g/L|120-160|N|||F\r",
+        _ => "MSH|^~\\&|PAS|DEMO|HEMOWIRE|DEMO|20270101120000||SIU^S12|DEMO-$n|T|2.5.1\rSCH|APPT-$n\r$patient",
+    }
+}
+
+pub fn print_samples(count: str) needs { std.sys.Stdio } fails { StartError, std.sys.IoError } {
+    let n = std.num.parse_u64(count) catch { _ => fail StartError { message: "'$count' is not a whole number" } }
+    for i in 1..=n { std.sys.Stdio.write_out(sample_message(i).replace("\r", "\n"))? }
+}

@@ -1,0 +1,24 @@
+// SPDX-License-Identifier: Apache-2.0
+namespace hemowire
+
+test "messages are split at MSH whatever the line ends" {
+    assert split_messages("MSH|a\nPID|1\n\nMSH|b\r\nPID|2") == ["MSH|a\rPID|1\r", "MSH|b\rPID|2\r"]
+    assert split_messages("no header").is_empty()
+}
+
+test "every sample parses and has its own control id" {
+    for n in 1..=30 {
+        let msg = hl7_v2.parse_hl7(sample_message(n))?
+        assert summarize(msg).control_id == "DEMO-$n"
+    }
+}
+
+test "a description numbers repeated segments" {
+    let text = describe(hl7_v2.parse_hl7("MSH|^~\\&|A\rNTE|1\rNTE|2\r")?)
+    assert text.contains("  NTE-1  1\n") && text.contains("  NTE[2]-1  2\n")
+}
+
+test "only loopback names reach the console" {
+    assert is_local_host("127.0.0.1:8475") && is_local_host("localhost")
+    assert !is_local_host("evil.example:8475") && !is_local_host("") && !is_local_host("localhost.evil.example")
+}

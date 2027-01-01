@@ -1,0 +1,91 @@
+// SPDX-License-Identifier: Apache-2.0
+/// The `hemowire` command line.
+namespace hemowire
+
+const VERSION: str = "0.1.0"
+const USAGE: str = """
+hemowire $$VERSION: a small HL7 v2 interface engine
+
+  hemowire run CONFIG            start the engine
+  hemowire check CONFIG          check a configuration file and stop
+  hemowire view FILE             show a message field by field
+  hemowire send FILE IP:PORT     send each message in FILE over MLLP
+  hemowire sample COUNT          print made-up messages for testing
+
+Pre-release software. Do not use it with real patient data.
+"""
+
+priv fn load(path: str) -> Config needs { std.sys.Fs } fails { StartError } {
+    let text = std.sys.Fs.read_text(path) catch { _ => fail StartError { message: "could not read '$path'" } }
+    parse_config(text) catch { e => fail StartError { message: "$path: ${e.message}" } }
+}
+
+priv fn run(path: str)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Signals, std.sys.Stdio, std.sys.TlsRoots, std.tasks.Tasks }
+    fails { StartError }
+{
+    let config = load(path)?
+    prepare_folders(config)?
+    // Two engines on one database would deliver everything twice.
+    let lock = std.sys.Fs.try_lock_path("${config.database}.lock") catch { _ => fail StartError { message: "could not lock '${config.database}'" } }
+    match move lock {
+        .None => fail StartError { message: "another hemowire is already using '${config.database}'" },
+        .Some(held) => {
+            defer std.sys.Fs.Lock.release(move held)
+            let outbound = http.ClientFetchConfig { allow_http: true, allow_private_ips: true }
+            try {
+                provide { sql.sqlite.Open(config.database, .{}), tls.Disabled, http.DnsLookup, http.ClientFetch(outbound) } {
+                    // The default may lose the last commits in a power cut, after we said "accepted".
+                    sql.sqlite.Sqlite.pragma_exec("synchronous = FULL")?
+                    prepare_schema()?
+                    run_engine(config)?
+                }
+            } catch {
+                StartError { message } => fail StartError { message },
+                _ => fail StartError { message: "could not open the database '${config.database}'" },
+            }
+        },
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let args = std.os.args()
+        let command = args.get(0) ?? "help"
+        let wanted: u64 = match command {
+            "run" | "check" | "view" | "sample" => 2,
+            "send" => 3,
+            _ => 1,
+        }
+        if args.len() != wanted {
+            std.sys.Stdio.eprintln(USAGE.replace("$$VERSION", VERSION))
+            return 2
+        }
+        try {
+            match command {
+                "run" => run(args[1])?,
+                "check" => {
+                    let c = load(args[1])?
+                    std.sys.Stdio.write_out("ok: ${c.channels.len()} channel(s)\n")?
+                },
+                "view" => view_file(args[1])?,
+                "send" => send_file_to(args[1], args[2])?,
+                "sample" => print_samples(args[1])?,
+                "version" | "--version" => std.sys.Stdio.write_out("hemowire $VERSION\n")?,
+                _ => std.sys.Stdio.write_out(USAGE.replace("$$VERSION", VERSION))?,
+            }
+            0
+        } catch {
+            StartError { message } => {
+                std.sys.Stdio.eprintln("hemowire: $message")
+                1
+            },
+            std.sys.IoError { kind, .. } => {
+                // A closed pipe, such as `hemowire sample 1000 | head`, is not worth a message.
+                if kind is .BrokenPipe { return 0 }
+                std.sys.Stdio.eprintln("hemowire: $kind")
+                1
+            },
+        }
+    }
+}

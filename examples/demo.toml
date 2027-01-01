@@ -1,0 +1,46 @@
+# A demo that stays on this machine. Start it with:
+#   hemowire run examples/demo.toml
+database = "demo-data/hemowire.db"
+web_port = 8475
+
+# Lab results: rewrite two fields, then keep a copy of each message as a file.
+[[channel]]
+name = "lab-results"
+listen = "127.0.0.1:2575"
+accept = ["ORU^R01"]
+
+[[channel.transform]]
+action = "set"
+path = "MSH-5"
+value = "EHR"
+
+[[channel.transform]]
+action = "copy"
+from = "PID-3.1"
+path = "PID-2"
+
+[[channel.destination]]
+name = "archive"
+type = "file"
+path = "demo-data/lab-results"
+
+# Admissions: forward unchanged to the lab channel's neighbour below over MLLP.
+[[channel]]
+name = "admissions"
+listen = "127.0.0.1:2576"
+accept = ["ADT"]
+
+[[channel.destination]]
+name = "ward-system"
+type = "mllp"
+address = "127.0.0.1:2577"
+
+# Stands in for the ward system, so the demo is complete on its own.
+[[channel]]
+name = "ward-system"
+listen = "127.0.0.1:2577"
+
+[[channel.destination]]
+name = "inbox"
+type = "file"
+path = "demo-data/ward-system"
