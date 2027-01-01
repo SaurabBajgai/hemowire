@@ -1,0 +1,49 @@
+// SPDX-License-Identifier: Apache-2.0
+namespace hemowire
+
+priv const ORU: str = "MSH|^~\\&|LAB|HOSP|EHR|HOSP|20270101120000||ORU^R01|C1|P|2.5.1\rPID|1||TEST-1^^^HOSP^MR||ZZTEST^ALPHA||19700101|F\rOBX|1|NM|718-7^Hemoglobin^LN||13.8|g/dL\rOBX|2|NM|6690-2^Leukocytes^LN||7.1|10*3/uL\r"
+
+priv fn after(steps: [Transform]) -> str fails { hl7_v2.Hl7Error } {
+    let msg = hl7_v2.parse_hl7(ORU)?
+    transform(mut msg, steps)?
+    hl7_v2.format_hl7(msg, .Cr)
+}
+
+test "the summary carries type and control id" {
+    assert summarize(hl7_v2.parse_hl7(ORU)?) == Summary { message_type: "ORU^R01", control_id: "C1" }
+}
+
+test "a filter matches a full type or a whole family" {
+    assert accepts([], "ADT^A01")
+    assert accepts(["ORU^R01"], "ORU^R01")
+    assert accepts(["ADT"], "ADT^A08")
+    assert !accepts(["ADT^A0"], "ADT^A08")
+    assert !accepts(["ORU"], "ADT^A08")
+}
+
+test "no steps leave the message byte for byte the same" {
+    assert after([])? == ORU
+}
+
+test "set replaces one component and escapes delimiters" {
+    assert after([.Set { path: "PID-5.1", value: "A^B" }])?.contains("|A\\S\\B^ALPHA|")
+}
+
+test "set reaches the second OBX only" {
+    let out = after([.Set { path: "OBX[2]-5", value: "9.9" }])?
+    assert out.contains("LN||13.8|")
+    assert out.contains("LN||9.9|")
+}
+
+test "copy keeps the structure of a whole field" {
+    assert after([.Copy { from_path: "PID-3", path: "PID-2" }])?.contains("PID|1|TEST-1^^^HOSP^MR|TEST-1^^^HOSP^MR|")
+}
+
+test "clear empties a field, and a missing segment is left alone" {
+    assert after([.Clear("PID-7")])?.contains("ALPHA|||F")
+    assert after([.Set { path: "ZZZ-1", value: "x" }])? == ORU
+}
+
+test "set grows a short segment" {
+    assert after([.Set { path: "PID-10", value: "x" }])?.contains("|F||x\r")
+}

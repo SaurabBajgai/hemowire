@@ -1,0 +1,96 @@
+// SPDX-License-Identifier: Apache-2.0
+/// What happens to one message between arrival and delivery. Pure: no files, clock or network.
+namespace hemowire
+
+/// The header values the store indexes. None of them describe the patient.
+@derive(Eq, Show)
+pub struct Summary {
+    pub message_type: str,
+    pub control_id: str,
+}
+
+priv fn value_at(msg: hl7_v2.Message, path: str) -> str {
+    (msg.get_path(path) ?? .None) ?? ""
+}
+
+pub fn summarize(msg: hl7_v2.Message) -> Summary {
+    let code = value_at(msg, "MSH-9.1")
+    let trigger = value_at(msg, "MSH-9.2")
+    Summary {
+        message_type: if trigger.is_empty() { code } else { "$code^$trigger" },
+        control_id: value_at(msg, "MSH-10"),
+    }
+}
+
+/// True when `message_type` (`ADT^A01`) matches an entry. `ADT` alone matches every ADT event.
+pub fn accepts(accept: [str], message_type: str) -> bool {
+    if accept.len() == 0 { return true }
+    for want in accept {
+        if want == message_type || message_type.starts_with("$want^") { return true }
+    }
+    false
+}
+
+/// Writes `raw` (already escaped) at `q`, growing the segment as needed. Returns `false`, changing
+/// nothing, when the message has no such segment.
+priv fn write_at(mut msg: hl7_v2.Message, q: hl7_v2.QueryPath, raw: str) -> bool {
+    let seen: u64 = 0
+    for i in 0..msg.segments.len() {
+        if msg.segments[i].id != q.segment_id { continue }
+        seen += 1
+        if seen != q.segment_index { continue }
+
+        let bytes: [u8] = raw
+        let parsed = hl7_v2.parse_field_bytes(bytes, 0, bytes.len(), msg.encoding)
+        let f = q.field - 1
+        while msg.segments[i].fields.len() <= f { msg.segments[i].fields.push(hl7_v2.Field.empty()) }
+        if q.repetition is .None && q.component is .None {
+            msg.segments[i].fields[f] = parsed
+            return true
+        }
+        let r = (q.repetition ?? 1) - 1
+        while msg.segments[i].fields[f].repetitions.len() <= r {
+            msg.segments[i].fields[f].repetitions.push(hl7_v2.Repetition.empty())
+        }
+        if q.component is .None {
+            msg.segments[i].fields[f].repetitions[r] = parsed.repetitions[0].clone()
+            return true
+        }
+        let c = (q.component ?? 1) - 1
+        while msg.segments[i].fields[f].repetitions[r].components.len() <= c {
+            msg.segments[i].fields[f].repetitions[r].components.push(hl7_v2.Component.empty())
+        }
+        if q.subcomponent is .None {
+            msg.segments[i].fields[f].repetitions[r].components[c] = parsed.repetitions[0].components[0].clone()
+            return true
+        }
+        let s = (q.subcomponent ?? 1) - 1
+        while msg.segments[i].fields[f].repetitions[r].components[c].subcomponents.len() <= s {
+            msg.segments[i].fields[f].repetitions[r].components[c].subcomponents.push(hl7_v2.Subcomponent.new(""))
+        }
+        msg.segments[i].fields[f].repetitions[r].components[c].subcomponents[s] = hl7_v2.Subcomponent.new(
+            parsed.repetitions[0].components[0].subcomponents[0].raw,
+        )
+        return true
+    }
+    false
+}
+
+/// Applies `steps` in order. A step whose segment is missing does nothing.
+pub fn transform(mut msg: hl7_v2.Message, steps: [Transform]) fails { hl7_v2.Hl7Error } {
+    for step in steps {
+        match step {
+            .Set { path, value } => {
+                let escaped = hl7_v2.escape_hl7(value, msg.encoding)
+                let _ = write_at(mut msg, hl7_v2.parse_query_path(path)?, escaped)
+            },
+            .Copy { from_path, path } => {
+                let raw = msg.get_path_raw(from_path)? ?? ""
+                let _ = write_at(mut msg, hl7_v2.parse_query_path(path)?, raw)
+            },
+            .Clear(path) => {
+                let _ = write_at(mut msg, hl7_v2.parse_query_path(path)?, "")
+            },
+        }
+    }
+}
