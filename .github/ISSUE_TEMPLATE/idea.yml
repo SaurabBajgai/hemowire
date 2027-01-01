@@ -1,0 +1,10 @@
+name: Idea
+description: Suggest a change
+labels: [enhancement]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: What are you trying to do, and what gets in the way?
+      description: Please use no real patient data.
+    validations: { required: true }

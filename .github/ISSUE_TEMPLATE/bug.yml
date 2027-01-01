@@ -1,0 +1,30 @@
+name: Bug
+description: Something does not work as documented
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: "**Do not paste real messages.** Rebuild the problem with `hemowire sample`. Report security problems [privately](https://github.com/SaurabBajgai/hemowire/security/advisories/new)."
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened, and what did you expect?
+    validations: { required: true }
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps, configuration and made-up message
+    validations: { required: true }
+  - type: input
+    id: version
+    attributes:
+      label: Hemowire version and system
+      placeholder: 0.1.0, macOS 15 on Apple silicon
+    validations: { required: true }
+  - type: checkboxes
+    id: data
+    attributes:
+      label: Patient data
+      options:
+        - label: Everything here is made up
+          required: true
