@@ -1,0 +1,264 @@
+// SPDX-License-Identifier: Apache-2.0
+/// The console's page, style and script, kept in the program so there is one file to install.
+namespace hemowire
+
+const CONSOLE_HTML: str = r##"<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Hemowire</title>
+<link rel="stylesheet" href="/console.css">
+<script src="/console.js" defer></script>
+</head>
+<body>
+<header>
+  <h1>Hemowire</h1>
+  <p id="state" role="status">Connecting</p>
+  <label class="toggle"><input type="checkbox" id="reveal"> Show patient details</label>
+</header>
+<main>
+  <section aria-labelledby="h-channels">
+    <h2 id="h-channels">Channels</h2>
+    <div class="scroll"><table id="channels">
+      <thead><tr><th>Channel</th><th>Received</th><th>Waiting</th><th>Delivered</th><th>Failed</th><th>Filtered</th><th>Rejected</th></tr></thead>
+      <tbody></tbody>
+    </table></div>
+  </section>
+  <div class="split">
+    <section aria-labelledby="h-messages">
+      <h2 id="h-messages">Messages</h2>
+      <div class="scroll"><table id="messages">
+        <thead><tr><th>No.</th><th>Received</th><th>Channel</th><th>Type</th><th>Control ID</th><th>Status</th></tr></thead>
+        <tbody></tbody>
+      </table></div>
+      <p id="empty" hidden>No messages yet. Send one with <code>hemowire send</code>.</p>
+      <button id="older" hidden>Show older</button>
+    </section>
+    <section id="detail" aria-labelledby="h-detail" aria-live="polite">
+      <h2 id="h-detail">Message</h2>
+      <p id="hint">Choose a message to read it.</p>
+      <div id="body" hidden>
+        <p id="note" hidden></p>
+        <table id="deliveries"><thead><tr><th>Destination</th><th>Status</th><th>Tries</th><th></th></tr></thead><tbody></tbody></table>
+        <div class="tabs"><button id="t-raw" aria-pressed="true">Received</button><button id="t-out" aria-pressed="false">Sent</button><span id="changes"></span></div>
+        <div id="segments"></div>
+      </div>
+    </section>
+  </div>
+</main>
+</body>
+</html>
+"##
+
+const CONSOLE_CSS: str = r##":root {
+  color-scheme: light dark;
+  --bg: #fbfaf8; --panel: #ffffff; --ink: #1f1d1a; --soft: #65605a; --line: #e2ded7;
+  --accent: #9b1c2e; --ok: #1e6b43; --warn: #8a5a00; --bad: #b3261e; --mark: #fff0c9; --pick: #f6e9ea;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #171514; --panel: #1f1d1b; --ink: #ece8e2; --soft: #a8a198; --line: #37332f;
+    --accent: #f08a98; --ok: #7fcfa2; --warn: #e6b65c; --bad: #ff9a90; --mark: #4a3b13; --pick: #33232a;
+  }
+}
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--bg); color: var(--ink); font: 15px/1.5 system-ui, sans-serif; }
+header { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 20px; padding: 14px 24px; border-bottom: 1px solid var(--line); background: var(--panel); }
+h1 { margin: 0; font-size: 19px; color: var(--accent); }
+h2 { margin: 0 0 10px; font-size: 16px; }
+#state { margin: 0; }
+#channels td { vertical-align: middle; white-space: nowrap; }
+.toggle { margin-left: auto; cursor: pointer; }
+main { padding: 20px 24px 48px; display: grid; grid-template-columns: minmax(0, 1fr); gap: 28px; }
+.split { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 28px; align-items: start; }
+@media (max-width: 1000px) { .split { grid-template-columns: minmax(0, 1fr); } }
+.scroll { overflow-x: auto; }
+table { width: 100%; border-collapse: collapse; font-variant-numeric: tabular-nums; }
+th, td { text-align: left; padding: 7px 10px; border-bottom: 1px solid var(--line); vertical-align: top; }
+th { color: var(--soft); font-weight: 600; font-size: 13px; white-space: nowrap; }
+#messages tbody tr { cursor: pointer; }
+#messages tbody tr:hover, #messages tbody tr[aria-selected="true"] { background: var(--pick); }
+#messages td { white-space: nowrap; }
+button { font: inherit; color: var(--ink); background: var(--panel); border: 1px solid var(--line); border-radius: 6px; padding: 5px 12px; cursor: pointer; }
+button[aria-pressed="true"] { border-color: var(--accent); color: var(--accent); }
+:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+#older { margin-top: 12px; }
+.ok { color: var(--ok); } .warn { color: var(--warn); } .bad { color: var(--bad); }
+.why { display: block; color: var(--soft); font-size: 13px; }
+.tabs { display: flex; align-items: center; gap: 8px; margin: 18px 0 10px; }
+#changes { color: var(--soft); }
+.segment { margin: 0 0 14px; border: 1px solid var(--line); border-radius: 8px; background: var(--panel); overflow: hidden; }
+.segment h3 { margin: 0; padding: 7px 12px; font-size: 14px; border-bottom: 1px solid var(--line); }
+.segment h3 span { color: var(--soft); font-weight: 400; margin-left: 8px; }
+.segment dl { margin: 0; display: grid; grid-template-columns: 78px minmax(90px, 170px) minmax(0, 1fr); font-size: 14px; }
+.segment dt, .segment dd { margin: 0; padding: 4px 12px; }
+.segment dt { font-family: ui-monospace, monospace; color: var(--soft); }
+.segment .label { color: var(--soft); }
+.segment .value { font-family: ui-monospace, monospace; overflow-wrap: anywhere; }
+.changed { background: var(--mark); }
+pre { white-space: pre-wrap; overflow-wrap: anywhere; }
+"##
+
+const CONSOLE_JS: str = r##""use strict";
+const $ = (id) => document.getElementById(id);
+const SEGMENTS = { MSH: "Message header", EVN: "Event", PID: "Patient", NK1: "Next of kin", PV1: "Visit", ORC: "Order", OBR: "Request", OBX: "Result", AL1: "Allergy", DG1: "Diagnosis", NTE: "Note", MSA: "Acknowledgement", ERR: "Error", SCH: "Appointment", IN1: "Insurance", GT1: "Guarantor", TXA: "Document" };
+const FIELDS = {
+  MSH: { 1: "Separator", 2: "Encoding", 3: "From system", 4: "From site", 5: "To system", 6: "To site", 7: "Created", 9: "Type", 10: "Control ID", 11: "Processing", 12: "Version" },
+  PID: { 2: "Patient ID", 3: "Identifiers", 5: "Name", 7: "Date of birth", 8: "Sex", 11: "Address", 13: "Phone", 18: "Account", 19: "National number" },
+  PV1: { 2: "Class", 3: "Location", 7: "Attending", 19: "Visit number", 44: "Admitted", 45: "Discharged" },
+  OBR: { 2: "Placer order", 3: "Filler order", 4: "Service", 7: "Observed", 16: "Ordered by", 22: "Reported", 25: "Status" },
+  OBX: { 2: "Value type", 3: "Observation", 5: "Value", 6: "Units", 7: "Reference range", 8: "Flag", 11: "Status", 14: "Observed" },
+  EVN: { 1: "Event", 2: "Recorded" },
+  MSA: { 1: "Code", 2: "Control ID", 3: "Text" }
+};
+// Segments shown in full without the switch: headers only. Everything else may identify a person.
+const OPEN = new Set(["MSH", "MSA", "EVN"]);
+let rows = [], picked = null, detail = null, tab = "raw", channelFilter = "";
+
+function el(tag, text, cls) {
+  const e = document.createElement(tag);
+  if (text !== undefined) e.textContent = text;
+  if (cls) e.className = cls;
+  return e;
+}
+async function get(path) {
+  const r = await fetch(path);
+  if (!r.ok) throw new Error(path + " answered " + r.status);
+  return r.json();
+}
+function status(m) {
+  if (m.verdict === "rejected") return ["Rejected", "bad"];
+  if (m.verdict === "filtered") return ["Filtered", ""];
+  if (m.failed) return ["Failed", "bad"];
+  if (m.pending) return ["Waiting", "warn"];
+  return ["Delivered", "ok"];
+}
+function drawChannels(list) {
+  $("channels").tBodies[0].replaceChildren(...list.map((c) => {
+    const tr = el("tr");
+    const name = el("td"), b = el("button", c.channel);
+    b.setAttribute("aria-pressed", String(channelFilter === c.channel));
+    b.title = "Show only this channel";
+    b.onclick = () => { channelFilter = channelFilter === c.channel ? "" : c.channel; rows = []; refresh(); };
+    name.append(b);
+    tr.append(name, el("td", c.received), el("td", c.pending, c.pending ? "warn" : ""), el("td", c.delivered), el("td", c.failed, c.failed ? "bad" : ""), el("td", c.filtered), el("td", c.rejected, c.rejected ? "bad" : ""));
+    return tr;
+  }));
+}
+function drawMessages() {
+  $("empty").hidden = rows.length > 0;
+  $("messages").tBodies[0].replaceChildren(...rows.map((m) => {
+    const tr = el("tr"), [word, cls] = status(m);
+    tr.tabIndex = 0;
+    tr.setAttribute("aria-selected", String(m.id === picked));
+    tr.append(el("td", m.id), el("td", new Date(m.received_ms).toLocaleTimeString()), el("td", m.channel), el("td", m.message_type || "Unknown"), el("td", m.control_id), el("td", word, cls));
+    tr.onclick = () => choose(m.id);
+    tr.onkeydown = (e) => { if (e.key === "Enter") choose(m.id); };
+    return tr;
+  }));
+}
+function segmentsOf(text) {
+  return text.split(/\r\n|\r|\n/).filter(Boolean).map((line) => {
+    const id = line.slice(0, 3), sep = detail.raw[3] || "|";
+    const parts = line.split(sep);
+    // The separator itself counts as the first field of a header.
+    const fields = id === "MSH" ? [sep, ...parts.slice(1)] : parts.slice(1);
+    return { id, fields };
+  });
+}
+function drawDetail() {
+  $("hint").hidden = true;
+  $("body").hidden = false;
+  $("h-detail").textContent = "Message " + picked;
+  $("note").hidden = !detail.note;
+  $("note").textContent = detail.note;
+  $("deliveries").hidden = detail.deliveries.length === 0;
+  $("deliveries").tBodies[0].replaceChildren(...detail.deliveries.map((d) => {
+    const tr = el("tr"), st = el("td"), act = el("td");
+    const look = { pending: ["Waiting", "warn"], delivered: ["Delivered", "ok"], failed: ["Failed", "bad"] }[d.state];
+    st.append(el("span", look[0], look[1]));
+    if (d.last_error) st.append(el("span", d.last_error, "why"));
+    if (d.state === "failed") {
+      const b = el("button", "Send again");
+      b.onclick = async () => {
+        b.disabled = true;
+        await fetch("/api/deliveries/" + d.id + "/retry", { method: "POST", headers: { "X-Hemowire": "1" } });
+        refresh();
+      };
+      act.append(b);
+    }
+    tr.append(el("td", d.destination), st, el("td", d.attempts), act);
+    return tr;
+  }));
+  $("t-raw").setAttribute("aria-pressed", String(tab === "raw"));
+  $("t-out").setAttribute("aria-pressed", String(tab === "out"));
+  $("t-out").disabled = !detail.out;
+  const readable = detail.raw.startsWith("MSH");
+  const reveal = $("reveal").checked;
+  if (!readable) {
+    $("changes").textContent = "";
+    $("segments").replaceChildren(el("pre", reveal ? detail.raw : "Hidden. Turn on “Show patient details” to read it."));
+    return;
+  }
+  const raw = segmentsOf(detail.raw), out = detail.out ? segmentsOf(detail.out) : raw;
+  const shown = tab === "raw" ? raw : out, other = tab === "raw" ? out : raw;
+  let changed = 0;
+  $("segments").replaceChildren(...shown.map((s, i) => {
+    const box = el("div", undefined, "segment"), h = el("h3", s.id), dl = el("dl");
+    h.append(el("span", SEGMENTS[s.id] || ""));
+    const n = Math.max(s.fields.length, other[i] ? other[i].fields.length : 0);
+    for (let f = 0; f < n; f++) {
+      const value = s.fields[f] || "", before = (other[i] && other[i].fields[f]) || "";
+      const diff = value !== before;
+      if (!value && !diff) continue;
+      if (diff) changed++;
+      const open = reveal || OPEN.has(s.id);
+      const cells = [el("dt", s.id + "-" + (f + 1)), el("dd", (FIELDS[s.id] || {})[f + 1] || "", "label"), el("dd", value ? (open ? value : "••••") : "(empty)", "value")];
+      if (diff) cells.forEach((c) => c.classList.add("changed"));
+      dl.append(...cells);
+    }
+    box.append(h, dl);
+    return box;
+  }));
+  $("changes").textContent = !detail.out ? "Not sent anywhere" : changed ? changed + (changed === 1 ? " field" : " fields") + " changed by this channel" : "Sent unchanged";
+}
+async function choose(id) {
+  picked = id;
+  drawMessages();
+  detail = await get("/api/messages/" + id);
+  if (!detail.out) tab = "raw";
+  drawDetail();
+}
+async function refresh() {
+  try {
+    const q = "channel=" + encodeURIComponent(channelFilter);
+    const [channels, latest] = await Promise.all([get("/api/channels"), get("/api/messages?" + q)]);
+    const oldest = latest.length ? latest[latest.length - 1].id : 0;
+    rows = latest.concat(rows.filter((m) => m.id < oldest));
+    drawChannels(channels);
+    if (!document.activeElement.closest("#messages")) drawMessages();
+    $("older").hidden = latest.length < 50 || rows[rows.length - 1].id === 1;
+    if (picked) {
+      const next = await get("/api/messages/" + picked);
+      if (JSON.stringify(next) !== JSON.stringify(detail)) { detail = next; drawDetail(); }
+    }
+    $("state").textContent = "Running";
+    $("state").className = "ok";
+  } catch (e) {
+    $("state").textContent = "Cannot reach the engine. Is it still running?";
+    $("state").className = "bad";
+  }
+}
+$("older").onclick = async () => {
+  const more = await get("/api/messages?channel=" + encodeURIComponent(channelFilter) + "&before=" + rows[rows.length - 1].id);
+  rows = rows.concat(more);
+  drawMessages();
+  $("older").hidden = more.length < 50;
+};
+$("reveal").onchange = () => { if (detail) drawDetail(); };
+$("t-raw").onclick = () => { tab = "raw"; drawDetail(); };
+$("t-out").onclick = () => { tab = "out"; drawDetail(); };
+refresh();
+setInterval(refresh, 2000);
+"##

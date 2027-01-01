@@ -1,0 +1,108 @@
+// SPDX-License-Identifier: Apache-2.0
+/// The local console: a page and a small JSON API. It listens on loopback only and has no
+/// accounts, so anyone who can log in to this machine can open it.
+namespace hemowire
+
+const ROUTE_PAGE: u32 = 1
+const ROUTE_SCRIPT: u32 = 2
+const ROUTE_STYLE: u32 = 3
+const ROUTE_CHANNELS: u32 = 4
+const ROUTE_MESSAGES: u32 = 5
+const ROUTE_MESSAGE: u32 = 6
+const ROUTE_RETRY: u32 = 7
+const PAGE_SIZE: i64 = 50
+
+@derive(std.Json)
+priv struct MessageView {
+    raw: str,
+    out: str,
+    note: str,
+    deliveries: Vec<DeliveryRow>,
+}
+
+/// Bytes as text for the screen. Anything that is not UTF-8 shows its non-ASCII bytes as `?`.
+priv fn for_screen(bytes: [u8]) -> str {
+    std.bytes.to_str(bytes) catch {
+        std.Malformed { .. } => {
+            let plain = std.bytes.Bytes.with_capacity(bytes.len())
+            for b in bytes { plain.push_byte(if b < 128 { b } else { '?' }) }
+            plain.to_str() ?? ""
+        },
+    }
+}
+
+/// A browser can be tricked into calling a loopback server through a name that an attacker points
+/// at 127.0.0.1. Such a request still carries the attacker's name here.
+pub fn is_local_host(host: str) -> bool {
+    let name: str = host[0..(host.find(":") ?? host.len())].clone()
+    name == "127.0.0.1" || name == "localhost"
+}
+
+priv fn guarded(move r: http.Response) -> http.Response {
+    r.with_header("Content-Security-Policy", "default-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'")
+        .with_header("X-Content-Type-Options", "nosniff")
+        .with_header("Referrer-Policy", "no-referrer")
+        .with_header("Cache-Control", "no-store")
+}
+
+priv fn query_value(req: http.Request, key: str) -> str {
+    let text = std.bytes.to_str(req.query()) ?? ""
+    std.url.query_param(text, key) ?? ""
+}
+
+priv fn id_of(req: http.Request) -> i64 { std.num.parse_i64(req.param(0) ?? "") ?? 0 }
+
+priv fn answer(channels: [Channel], req: http.Request) -> http.Response needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    match req.route_id() {
+        ROUTE_PAGE => http.Response.text(200, CONSOLE_HTML.clone()).with_content_type("text/html; charset=utf-8"),
+        ROUTE_SCRIPT => http.Response.text(200, CONSOLE_JS.clone()).with_content_type("text/javascript; charset=utf-8"),
+        ROUTE_STYLE => http.Response.text(200, CONSOLE_CSS.clone()).with_content_type("text/css; charset=utf-8"),
+        ROUTE_CHANNELS => {
+            let rows: Vec<ChannelCounts> = []
+            for c in channels { rows.push(counts(c.name)?) }
+            http.Response.json(200, rows)
+        },
+        ROUTE_MESSAGES => {
+            let before = std.num.parse_i64(query_value(req, "before")) ?? std.i64.MAX
+            http.Response.json(200, list_messages(query_value(req, "channel"), before, PAGE_SIZE)?)
+        },
+        ROUTE_MESSAGE => {
+            let id = id_of(req)
+            let .Some(body) = message_body(id)? else { return http.Response.status(404) }
+            http.Response.json(200, MessageView {
+                raw: for_screen(body.raw),
+                out: for_screen(body.out),
+                note: body.note.clone(),
+                deliveries: deliveries_of(id)?,
+            })
+        },
+        ROUTE_RETRY => {
+            // Other sites cannot add this header without permission, which is never given.
+            if req.header("X-Hemowire") is .None { return http.Response.status(403) }
+            http.Response.status(if requeue(id_of(req), now_ms())? { 204 } else { 409 })
+        },
+        _ => http.Response.status(404),
+    }
+}
+
+pub layer Console(channels: Vec<Channel>): http.App needs { sql.Db, std.sys.Clock, std.sys.Stdio } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Get, "/", ROUTE_PAGE)?
+        b.add(.Get, "/console.js", ROUTE_SCRIPT)?
+        b.add(.Get, "/console.css", ROUTE_STYLE)?
+        b.add(.Get, "/api/channels", ROUTE_CHANNELS)?
+        b.add(.Get, "/api/messages", ROUTE_MESSAGES)?
+        b.add(.Get, "/api/messages/{id}", ROUTE_MESSAGE)?
+        b.add(.Post, "/api/deliveries/{id}/retry", ROUTE_RETRY)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        if !is_local_host(req.header("Host") ?? "") { return guarded(http.Response.status(403)) }
+        guarded(answer(channels, req) catch {
+            e => {
+                std.sys.Stdio.eprintln("console: queue problem: $e")
+                http.Response.status(500)
+            },
+        })
+    }
+}
