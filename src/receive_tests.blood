@@ -1,0 +1,34 @@
+// SPDX-License-Identifier: Apache-2.0
+namespace hemowire
+
+priv fn labs(steps: Vec<Transform>) -> Channel {
+    Channel { name: "labs", listen: "127.0.0.1:1", accept: ["ORU"], transforms: steps.clone(), destinations: [] }
+}
+
+priv fn answer_to(payload: [u8], id: Option<i64>) -> str fails { hl7_v2.Hl7Error, std.Malformed } {
+    let frame = acknowledge(judge(labs([]), payload, 0), id, 1_798_804_800_000)
+    std.bytes.to_str(hl7_v2.unwrap_mllp(frame)?)?
+}
+
+test "a readable message is accepted and answered to its sender" {
+    let text = answer_to("MSH|^~\\&|LAB|A|EHR|B|2027||ORU^R01|C1|P|2.5.1\r", .Some(7))?
+    assert text == "MSH|^~\\&|EHR|B|LAB|A|20270101120000+0000||ACK^R01^ACK|HL7|P|2.5.1\rMSA|AA|C1\r"
+}
+
+test "a message that could not be stored is never called accepted" {
+    assert answer_to("MSH|^~\\&|LAB|A|EHR|B|2027||ORU^R01|C1|P|2.5.1\r", .None)?.contains("MSA|AE|C1|")
+}
+
+test "unreadable input is rejected with a reason" {
+    assert answer_to("hello", .Some(1))?.contains("MSA|AR||")
+    assert answer_to("MSH|^~\\&|LAB|A|EHR|B|2027||ORU^R01||P|2.5.1\r", .Some(1))?.contains("control id")
+}
+
+test "other types are kept as filtered" {
+    assert judge(labs([]), "MSH|^~\\&|LAB|A|EHR|B|2027||ADT^A01|C1|P|2.5.1\r", 0).arrival.verdict == .Filtered
+}
+
+test "without steps the delivered bytes are the received bytes" {
+    let odd = "MSH|^~\\&|LAB|A|EHR|B|2027||ORU^R01|C1|P|2.5.1\nPID|1||||\n"
+    assert judge(labs([]), odd, 0).arrival.out == std.bytes.of_str(odd)
+}

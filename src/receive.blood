@@ -1,0 +1,210 @@
+// SPDX-License-Identifier: Apache-2.0
+/// The receiving side: MLLP connections in, one acknowledgement out per message.
+namespace hemowire
+
+/// Largest message accepted, in bytes. Protects memory from a sender that never ends its frame.
+pub const MAX_MESSAGE: u64 = 16_777_216
+const READ_CHUNK: u64 = 65_536
+/// A silent sender is disconnected after this long. Senders reconnect by themselves.
+const IDLE_SECONDS: i64 = 600
+/// Senders one channel serves at once. Further ones wait in the listen queue.
+pub const CONNECTIONS_PER_CHANNEL: u64 = 8
+
+pub fn now_ms() -> i64 needs { std.sys.Clock } { std.time.wall_ns() / 1_000_000 }
+
+priv fn two(n: u64) -> str { if n < 10 { "0$n" } else { "$n" } }
+
+/// `ms` as an HL7 timestamp in UTC, such as `20270101120000+0000`.
+pub fn hl7_time(ms: i64) -> str {
+    let text = std.time.format_rfc3339(std.time.Timestamp { ns: ms * 1_000_000 })
+    let digits = ""
+    for i in 0..19 {
+        let c = text.byte(i)
+        if c >= '0' && c <= '9' { digits.push(text[i..i + 1]) }
+    }
+    "$digits+0000"
+}
+
+/// A message judged and ready to store.
+pub struct Judged {
+    pub arrival: Arrival,
+    /// The parsed message as it arrived, absent when it could not be read.
+    pub parsed: Option<hl7_v2.Message>,
+}
+
+priv fn rejected(channel: Channel, payload: [u8], at_ms: i64, note: str) -> Judged {
+    Judged {
+        arrival: Arrival {
+            channel: channel.name.clone(),
+            verdict: .Rejected,
+            message_type: "",
+            control_id: "",
+            raw: payload.to_vec(),
+            out: [],
+            note: note.clone(),
+            at_ms,
+        },
+        parsed: .None,
+    }
+}
+
+/// Decides what to do with one received message. Pure, so every rule here is testable.
+pub fn judge(channel: Channel, payload: [u8], at_ms: i64) -> Judged {
+    let options = hl7_v2.ParseOptions { allow_batch_headers: false }
+    let msg = hl7_v2.parse_hl7_bytes_with(payload, options) catch {
+        e => return rejected(channel, payload, at_ms, e.format()),
+    }
+    let about = summarize(msg)
+    if about.message_type.is_empty() { return rejected(channel, payload, at_ms, "MSH-9 (message type) is empty") }
+    if about.control_id.is_empty() { return rejected(channel, payload, at_ms, "MSH-10 (control id) is empty") }
+
+    let verdict: Verdict = .Filtered
+    let note = "type not accepted by this channel"
+    let out: Vec<u8> = []
+    if accepts(channel.accept, about.message_type) {
+        // Without steps, the original bytes go out untouched, line endings included.
+        if channel.transforms.is_empty() {
+            out = payload.to_vec()
+        } else {
+            let edited = msg.clone()
+            try { transform(mut edited, channel.transforms)? } catch {
+                e => return rejected(channel, payload, at_ms, e.format()),
+            }
+            out = hl7_v2.format_hl7_bytes(edited, .Cr)
+        }
+        verdict = .Accepted
+        note = ""
+    }
+    Judged {
+        arrival: Arrival {
+            channel: channel.name.clone(),
+            verdict,
+            message_type: about.message_type,
+            control_id: about.control_id,
+            raw: payload.to_vec(),
+            out,
+            note,
+            at_ms,
+        },
+        parsed: .Some(msg),
+    }
+}
+
+/// The acknowledgement frame for a judged message. `id` is `.None` when it could not be stored,
+/// which asks the sender to keep the message and try again.
+pub fn acknowledge(j: Judged, id: Option<i64>, at_ms: i64) -> Vec<u8> {
+    let stamp = hl7_time(at_ms)
+    let own_id = if id is .Some(n) { "HL$n" } else { "HLT$at_ms" }
+    let code: hl7_v2.AckCode = if id is .None { .AE } else if j.arrival.verdict is .Rejected { .AR } else { .AA }
+    let text: Option<str> = match code {
+        .AE => .Some("Message could not be stored, send it again"),
+        .AR => .Some(j.arrival.note.clone()),
+        _ => .None,
+    }
+    if j.parsed is .Some(msg) {
+        let made = try hl7_v2.build_ack_mllp(msg, code, own_id, stamp, text)
+        if made is .Ok(frame) { return frame }
+    }
+    let reason = hl7_v2.escape_hl7(text ?? "", hl7_v2.EncodingChars.standard())
+    hl7_v2.wrap_mllp_str("MSH|^~\\&|HEMOWIRE||||$stamp||ACK|$own_id|P|2.5.1\rMSA|${code.as_str()}||$reason\r")
+}
+
+priv fn names_of(channel: Channel) -> Vec<str> { [d.name.clone() for d in channel.destinations] }
+
+/// Judges, stores and answers one message.
+pub fn take_in(channel: Channel, payload: [u8]) -> Vec<u8> needs { sql.Db, std.sys.Clock, std.sys.Stdio } {
+    let at_ms = now_ms()
+    let j = judge(channel, payload, at_ms)
+    let id: Option<i64> = try { .Some(save(j.arrival, names_of(channel))?) } catch {
+        e => {
+            std.sys.Stdio.eprintln("${channel.name}: could not store a message: $e")
+            .None
+        },
+    }
+    acknowledge(j, id, at_ms)
+}
+
+/// Serves one sender until it hangs up, goes silent or breaks the framing.
+pub fn converse(channel: Channel, fd: std.os.Fd) needs { sql.Db, std.sys.Clock, std.sys.Stdio, std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+    let poller = watch(fd)?
+    defer unwatch(mut poller)
+    let buffer = std.bytes.Bytes.with_capacity(READ_CHUNK)
+    loop {
+        let before = buffer.len()
+        if !wait_readable(mut poller, IDLE_SECONDS * 1000)? { return }
+        if std.sys.Net.recv_upto(fd, mut buffer, READ_CHUNK)? == 0 { return }
+        // Only an end byte can complete a frame, so a long message is not rescanned per chunk.
+        if before > 0 && !buffer.view_of()[before - 1..].any({ b => b == hl7_v2.MLLP_END_BLOCK }) {
+            if buffer.len() > MAX_MESSAGE { return }
+            continue
+        }
+        let at: u64 = 0
+        loop {
+            // Some senders put line ends between frames.
+            while at < buffer.len() && (buffer.view_of()[at] == '\r' || buffer.view_of()[at] == '\n') { at += 1 }
+            match hl7_v2.next_mllp_frame(buffer.view_of()[at..]) {
+                .Complete(start, end, next) => {
+                    let reply = take_in(channel, buffer.view_of()[at + start..at + end])
+                    std.sys.Net.send(fd, reply)?
+                    at += next
+                },
+                .Incomplete => break,
+                .Invalid(_) => {
+                    std.sys.Stdio.eprintln("${channel.name}: closed a connection that broke MLLP framing")
+                    return
+                },
+            }
+        }
+        if at > 0 {
+            let rest = std.bytes.Bytes.with_capacity(READ_CHUNK)
+            rest.push_bytes(buffer.view_of()[at..])
+            buffer = rest
+        }
+        if buffer.len() > MAX_MESSAGE {
+            std.sys.Stdio.eprintln("${channel.name}: closed a connection whose message passed $MAX_MESSAGE bytes")
+            return
+        }
+    }
+}
+
+/// A poller that watches one socket for data.
+pub fn watch(fd: std.os.Fd) -> std.sys.Poller needs { std.sys.Poll } fails { std.sys.IoError } {
+    let poller = std.sys.Poll.open()?
+    std.sys.Poll.register_fd(mut poller, fd.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
+    poller
+}
+
+pub fn unwatch(mut poller: std.sys.Poller) needs { std.sys.Poll } { std.sys.Poll.close(mut poller) ?? () }
+
+/// Waits until the socket has data or has closed. `false` after `limit_ms`, or when the engine is
+/// stopping, which it notices within a quarter of a second.
+pub fn wait_readable(mut poller: std.sys.Poller, limit_ms: i64) -> bool needs { std.sys.Poll } fails { std.sys.IoError } {
+    let waited: i64 = 0
+    let events: Vec<std.sys.PollEvent> = []
+    while waited < limit_ms {
+        if std.tasks.scope_cancelled() { return false }
+        events.clear()
+        if std.sys.Poll.wait(mut poller, mut events, .Some(250_000_000))? > 0 { return true }
+        waited += 250
+    }
+    false
+}
+
+/// Serves senders of one channel, one at a time, until the surrounding scope is cancelled. The
+/// engine runs [[CONNECTIONS_PER_CHANNEL]] of these on the same listener.
+pub fn serve_senders(channel: Channel, listener: std.os.Fd) needs { sql.Db, std.sys.Clock, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.tasks.Tasks } {
+    while !std.tasks.scope_cancelled() {
+        try {
+            let fd = std.sys.Net.accept(listener)?
+            defer std.sys.Net.close_quiet(move fd)
+            try { converse(channel, fd)? } catch {
+                std.sys.IoError { .. } => std.sys.Stdio.eprintln("${channel.name}: a connection ended early"),
+            }
+        } catch {
+            std.sys.IoError { .. } => {
+                // Stopping, or out of descriptors. Pause so the second case cannot spin.
+                std.tasks.sleep(std.time.millis(100)) catch { std.tasks.Cancelled { .. } => return }
+            },
+        }
+    }
+}
