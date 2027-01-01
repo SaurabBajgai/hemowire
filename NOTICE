@@ -1,0 +1,17 @@
+Hemowire
+Copyright 2027 Saurab Bajgain and Hemowire contributors
+
+This product includes software from these projects. Their licenses are in licenses/.
+
+- hl7_v2 0.1.0, Copyright (c) 2026 Blood-Libs contributors, MIT License
+  https://github.com/Blood-Libs/hl7-v2
+  licenses/hl7_v2.txt
+
+- Blood 0.0.30: standard library, runtime, and the packages bsqlite, html,
+  http, schedule, sql, sql.sqlite, tls, tls.io and toml.
+  Copyright (c) 2026 Anomaly, MIT License
+  https://github.com/anomalyco/blood
+  licenses/blood.txt, licenses/blood-third-party.md, licenses/unicode.txt
+
+Hemowire was written from the published HL7 v2 standard and its own design. It
+contains no code from any other interface engine.
