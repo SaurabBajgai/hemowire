@@ -1,0 +1,73 @@
+// SPDX-License-Identifier: Apache-2.0
+namespace hemowire
+
+priv fn arrival(control_id: str, verdict: Verdict) -> Arrival {
+    Arrival {
+        channel: "labs",
+        verdict,
+        message_type: "ORU^R01",
+        control_id: control_id.clone(),
+        raw: std.bytes.of_str("raw $control_id"),
+        out: std.bytes.of_str("out $control_id"),
+        note: "",
+        at_ms: 1000,
+    }
+}
+
+test "an accepted message waits for every destination, and a filtered one for none" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory } {
+        prepare_schema()?
+        let _ = save(arrival("A", .Accepted), ["x", "y"])?
+        let _ = save(arrival("B", .Filtered), ["x", "y"])?
+        let c = counts("labs")?
+        assert c.received == 2
+        assert c.filtered == 1
+        assert c.pending == 2
+        assert due("labs", "x", 2000, 10)?.len() == 1
+        assert due("labs", "x", 2000, 10)?[0].body == std.bytes.of_str("out A")
+    }
+}
+
+test "a message backing off holds back the ones behind it" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory } {
+        prepare_schema()?
+        let _ = save(arrival("A", .Accepted), ["x"])?
+        let _ = save(arrival("B", .Accepted), ["x"])?
+        let first = due("labs", "x", 2000, 10)?[0].id
+        mark_tried(first, "down", .Some(5000), 2000)?
+        assert due("labs", "x", 4999, 10)?.is_empty()
+        let ready = due("labs", "x", 5000, 10)?
+        assert ready.len() == 2
+        assert ready[0].control_id == "A"
+        assert ready[0].attempts == 1
+    }
+}
+
+test "a parked message lets the queue move and can be sent again once" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory } {
+        prepare_schema()?
+        let _ = save(arrival("A", .Accepted), ["x"])?
+        let _ = save(arrival("B", .Accepted), ["x"])?
+        let first = due("labs", "x", 2000, 10)?[0].id
+        mark_tried(first, "refused", .None, 2000)?
+        assert due("labs", "x", 2000, 10)?[0].control_id == "B"
+        assert counts("labs")?.failed == 1
+        assert requeue(first, 3000)?
+        assert !requeue(first, 3000)?
+        assert due("labs", "x", 3000, 10)?[0].control_id == "A"
+        mark_delivered(first, 3000)?
+        assert counts("labs")?.delivered == 1
+    }
+}
+
+test "listing pages backwards from the newest" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory } {
+        prepare_schema()?
+        for name in ["A", "B", "C"] { let _ = save(arrival(name, .Accepted), ["x"])? }
+        let page = list_messages("", 1_000_000, 2)?
+        assert page.len() == 2 && page[0].control_id == "C"
+        let rest = list_messages("labs", page[1].id, 2)?
+        assert rest.len() == 1 && rest[0].control_id == "A"
+        assert list_messages("other", 1_000_000, 2)?.is_empty()
+    }
+}

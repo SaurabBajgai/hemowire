@@ -1,0 +1,178 @@
+// SPDX-License-Identifier: Apache-2.0
+/// The durable queue. A message and its deliveries are written in one transaction, and only then
+/// may the sender be told "accepted".
+namespace hemowire
+
+/// What became of an arriving message.
+@derive(Copy, Eq, Show)
+pub enum Verdict {
+    Accepted,
+    /// Readable, but not a type this channel accepts.
+    Filtered,
+    /// Not readable as HL7 v2.
+    Rejected,
+}
+
+pub fn Verdict.text(v: Verdict) -> str {
+    match v {
+        .Accepted => "accepted",
+        .Filtered => "filtered",
+        .Rejected => "rejected",
+    }
+}
+
+pub struct Arrival {
+    pub channel: str,
+    pub verdict: Verdict,
+    pub message_type: str,
+    pub control_id: str,
+    /// The bytes as received, and as they will be delivered.
+    pub raw: Vec<u8>,
+    pub out: Vec<u8>,
+    pub note: str,
+    pub at_ms: i64,
+}
+
+/// One message waiting for one destination.
+@derive(sql.Row)
+pub struct Due {
+    pub id: i64,
+    pub message_id: i64,
+    pub control_id: str,
+    pub attempts: i64,
+    pub body: Vec<u8>,
+}
+
+@derive(sql.Row, std.Json)
+pub struct MessageRow {
+    pub id: i64,
+    pub channel: str,
+    pub received_ms: i64,
+    pub verdict: str,
+    pub message_type: str,
+    pub control_id: str,
+    pub pending: i64,
+    pub failed: i64,
+    pub delivered: i64,
+}
+
+@derive(sql.Row)
+pub struct MessageBody {
+    pub raw: Vec<u8>,
+    pub out: Vec<u8>,
+    pub note: str,
+}
+
+@derive(sql.Row, std.Json)
+pub struct DeliveryRow {
+    pub id: i64,
+    pub destination: str,
+    pub state: str,
+    pub attempts: i64,
+    pub last_error: str,
+    pub updated_ms: i64,
+}
+
+@derive(sql.Row, std.Json)
+pub struct ChannelCounts {
+    pub channel: str,
+    pub received: i64,
+    pub filtered: i64,
+    pub rejected: i64,
+    pub pending: i64,
+    pub failed: i64,
+    pub delivered: i64,
+}
+
+const SCHEMA_V1: str = """
+CREATE TABLE message(
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  channel TEXT NOT NULL,
+  received_ms INTEGER NOT NULL,
+  verdict TEXT NOT NULL,
+  message_type TEXT NOT NULL,
+  control_id TEXT NOT NULL,
+  raw BLOB NOT NULL,
+  out BLOB NOT NULL,
+  note TEXT NOT NULL
+);
+CREATE INDEX message_by_channel ON message(channel, id);
+CREATE TABLE delivery(
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  message_id INTEGER NOT NULL REFERENCES message(id),
+  channel TEXT NOT NULL,
+  destination TEXT NOT NULL,
+  state TEXT NOT NULL,
+  attempts INTEGER NOT NULL,
+  next_ms INTEGER NOT NULL,
+  last_error TEXT NOT NULL,
+  updated_ms INTEGER NOT NULL
+);
+CREATE INDEX delivery_queue ON delivery(channel, destination, state, id);
+CREATE INDEX delivery_by_message ON delivery(message_id);
+"""
+
+pub fn prepare_schema() needs { sql.Db } fails { sql.Error } {
+    let _ = sql.migrate([sql.Migration { version: 1, name: "messages_and_deliveries", up: SCHEMA_V1 }])?
+}
+
+/// Saves `a`, queued for every name in `destinations` when it was accepted. Returns its id.
+pub fn save(a: Arrival, destinations: [str]) -> i64 needs { sql.Db } fails { sql.Error } {
+    sql.tx_write(|mut tx: sql.Tx| -> i64 {
+        let verdict = a.verdict.text()
+        let id = tx.scalar<i64>(
+            sql"INSERT INTO message(channel, received_ms, verdict, message_type, control_id, raw, out, note) VALUES(${a.channel}, ${a.at_ms}, $verdict, ${a.message_type}, ${a.control_id}, ${a.raw}, ${a.out}, ${a.note}) RETURNING id",
+        )?
+        if a.verdict is .Accepted {
+            for name in destinations {
+                let _ = tx.exec(
+                    sql"INSERT INTO delivery(message_id, channel, destination, state, attempts, next_ms, last_error, updated_ms) VALUES($id, ${a.channel}, $name, 'pending', 0, 0, '', ${a.at_ms})",
+                )?
+            }
+        }
+        id
+    })?
+}
+
+/// The oldest waiting messages for a destination, in arrival order. Empty while the oldest one is
+/// backing off: later messages never overtake it, because an update must not arrive before the
+/// admission it updates.
+pub fn due(channel: str, destination: str, now_ms: i64, limit: i64) -> Vec<Due> needs { sql.Db } fails { sql.Error } {
+    let head = sql"SELECT next_ms FROM delivery WHERE channel = $channel AND destination = $destination AND state = 'pending' ORDER BY id LIMIT 1".scalar_opt<i64>()?
+    let .Some(next_ms) = head else { return [] }
+    if next_ms > now_ms { return [] }
+    sql"SELECT d.id AS id, d.message_id AS message_id, m.control_id AS control_id, d.attempts AS attempts, m.out AS body FROM delivery d JOIN message m ON m.id = d.message_id WHERE d.channel = $channel AND d.destination = $destination AND d.state = 'pending' ORDER BY d.id LIMIT $limit".query_as<Due>()?
+}
+
+pub fn mark_delivered(id: i64, now_ms: i64) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"UPDATE delivery SET state = 'delivered', attempts = attempts + 1, last_error = '', updated_ms = $now_ms WHERE id = $id".exec()?
+}
+
+/// Records a failed try: back in the queue until `next_ms`, or parked as failed when `.None`.
+pub fn mark_tried(id: i64, error: str, next_ms: Option<i64>, now_ms: i64) needs { sql.Db } fails { sql.Error } {
+    let state = if next_ms is .Some(_) { "pending" } else { "failed" }
+    let at = next_ms ?? 0
+    let _ = sql"UPDATE delivery SET state = $state, attempts = attempts + 1, next_ms = $at, last_error = $error, updated_ms = $now_ms WHERE id = $id".exec()?
+}
+
+/// Puts a failed delivery back in the queue. Returns `false` when it is not failed.
+pub fn requeue(id: i64, now_ms: i64) -> bool needs { sql.Db } fails { sql.Error } {
+    sql"UPDATE delivery SET state = 'pending', attempts = 0, next_ms = 0, updated_ms = $now_ms WHERE id = $id AND state = 'failed'".exec()? == 1
+}
+
+/// Newest first. `before` pages backwards; `channel` of `""` means all.
+pub fn list_messages(channel: str, before: i64, limit: i64) -> Vec<MessageRow> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT m.id AS id, m.channel AS channel, m.received_ms AS received_ms, m.verdict AS verdict, m.message_type AS message_type, m.control_id AS control_id, (SELECT count(*) FROM delivery d WHERE d.message_id = m.id AND d.state = 'pending') AS pending, (SELECT count(*) FROM delivery d WHERE d.message_id = m.id AND d.state = 'failed') AS failed, (SELECT count(*) FROM delivery d WHERE d.message_id = m.id AND d.state = 'delivered') AS delivered FROM message m WHERE m.id < $before AND ($channel = '' OR m.channel = $channel) ORDER BY m.id DESC LIMIT $limit".query_as<MessageRow>()?
+}
+
+pub fn message_body(id: i64) -> Option<MessageBody> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT raw, out, note FROM message WHERE id = $id".query_opt<MessageBody>()?
+}
+
+pub fn deliveries_of(id: i64) -> Vec<DeliveryRow> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT id, destination, state, attempts, last_error, updated_ms FROM delivery WHERE message_id = $id ORDER BY id".query_as<DeliveryRow>()?
+}
+
+pub fn counts(channel: str) -> ChannelCounts needs { sql.Db } fails { sql.Error } {
+    sql"SELECT $channel AS channel, (SELECT count(*) FROM message WHERE channel = $channel) AS received, (SELECT count(*) FROM message WHERE channel = $channel AND verdict = 'filtered') AS filtered, (SELECT count(*) FROM message WHERE channel = $channel AND verdict = 'rejected') AS rejected, (SELECT count(*) FROM delivery WHERE channel = $channel AND state = 'pending') AS pending, (SELECT count(*) FROM delivery WHERE channel = $channel AND state = 'failed') AS failed, (SELECT count(*) FROM delivery WHERE channel = $channel AND state = 'delivered') AS delivered".query_one<ChannelCounts>()?
+}
