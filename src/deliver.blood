@@ -1,0 +1,174 @@
+// SPDX-License-Identifier: Apache-2.0
+/// The sending side: one worker per destination, in order, with retries.
+namespace hemowire
+
+const REPLY_MS: i64 = 30_000
+const MAX_REPLY: u64 = 1_048_576
+/// Messages sent per pass, so one connection carries a whole batch.
+const BATCH: i64 = 100
+const IDLE_POLL_MS: i64 = 200
+
+/// How one delivery ended. The text is shown in the console, so it never quotes the message or
+/// the receiver's reply, which may hold patient details.
+@derive(Eq, Show)
+pub enum Outcome {
+    Delivered,
+    /// Might work later.
+    Retry(str),
+    /// The receiver said no for good. Trying again would repeat the refusal.
+    Refused(str),
+}
+
+/// Wait before try number `attempts + 1`: 1 s, 2 s, 4 s and so on, up to 5 minutes.
+pub fn backoff_ms(attempts: i64) -> i64 {
+    let wait: i64 = 1000
+    for _ in 0..attempts {
+        wait *= 2
+        if wait >= 300_000 { return 300_000 }
+    }
+    wait
+}
+
+/// Reads an MLLP acknowledgement for the message with `control_id`.
+pub fn read_ack(reply: [u8], control_id: str) -> Outcome {
+    let msg = hl7_v2.parse_hl7_bytes(reply) catch { e => return .Retry("the reply was not HL7: ${e.format()}") }
+    let code = (msg.get_path("MSA-1") ?? .None) ?? ""
+    let about = (msg.get_path("MSA-2") ?? .None) ?? ""
+    match code {
+        "AA" | "CA" => if about == control_id { .Delivered } else { .Retry("the reply acknowledged a different message") },
+        "AE" | "CE" => .Retry("the receiver reported an error ($code)"),
+        "AR" | "CR" => .Refused("the receiver rejected the message ($code)"),
+        _ => .Retry("the reply had no acknowledgement code"),
+    }
+}
+
+pub fn read_status(status: u16) -> Outcome {
+    if status >= 200 && status < 300 { return .Delivered }
+    // 408 and 429 ask for patience. Other 4xx mean this request will never be accepted.
+    if status >= 400 && status < 500 && status != 408 && status != 429 { return .Refused("the receiver answered HTTP $status") }
+    .Retry("the receiver answered HTTP $status")
+}
+
+/// Sends one frame on an open connection and waits for its acknowledgement.
+pub fn exchange(fd: std.os.Fd, mut poller: std.sys.Poller, body: [u8], control_id: str) -> Outcome needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+    let frame = hl7_v2.wrap_mllp_checked(body) catch { e => return .Refused("the message cannot be framed: ${e.format()}") }
+    std.sys.Net.send(fd, frame)?
+    let reply = std.bytes.Bytes.new()
+    loop {
+        if !wait_readable(mut poller, REPLY_MS)? { return .Retry("no acknowledgement in time") }
+        if std.sys.Net.recv_upto(fd, mut reply, 65_536)? == 0 { return .Retry("the receiver hung up before acknowledging") }
+        match hl7_v2.next_mllp_frame(reply.view_of()) {
+            .Complete(start, end, _) => return read_ack(reply.view_of()[start..end], control_id),
+            .Incomplete => if reply.len() > MAX_REPLY { return .Retry("the reply was too long") },
+            .Invalid(_) => return .Retry("the reply was not framed as MLLP"),
+        }
+    }
+}
+
+/// Writes down how `item` ended. Returns `true` when the next message may go.
+priv fn settle(d: Destination, item: Due, outcome: Outcome) -> bool needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let now = now_ms()
+    match outcome {
+        .Delivered => {
+            mark_delivered(item.id, now)?
+            true
+        },
+        .Refused(why) => {
+            mark_tried(item.id, why, .None, now)?
+            true
+        },
+        .Retry(why) => {
+            if item.attempts + 1 >= d.max_attempts {
+                mark_tried(item.id, "gave up: $why", .None, now)?
+                true
+            } else {
+                mark_tried(item.id, why, .Some(now + backoff_ms(item.attempts)), now)?
+                false
+            }
+        },
+    }
+}
+
+priv fn send_mllp(d: Destination, address: str, items: [Due]) needs { sql.Db, std.sys.Clock, std.sys.Net, std.sys.Poll } fails { sql.Error } {
+    let next: u64 = 0
+    let fault = try {
+        let addr = std.sys.SocketAddr.parse(address)?
+        let fd = std.sys.Net.connect(addr, .Some(std.os.Timespec { sec: 10, nsec: 0 }))?
+        defer std.sys.Net.close_quiet(move fd)
+        let poller = watch(fd)?
+        defer unwatch(mut poller)
+        while next < items.len() && !std.tasks.scope_cancelled() {
+            let outcome = exchange(fd, mut poller, items[next].body, items[next].control_id)?
+            // After a missing or odd reply the stream may still hold a late one: start afresh.
+            let clean = outcome is .Delivered | .Refused(_)
+            next += 1
+            if !settle(d, items[next - 1], outcome)? || !clean { return }
+        }
+        ""
+    } catch {
+        std.Malformed { .. } => "the address is not valid",
+        std.sys.IoError { kind, .. } => "connection problem: $kind",
+        e => fail e,
+    }
+    if !fault.is_empty() && next < items.len() { let _ = settle(d, items[next], .Retry(fault))? }
+}
+
+priv fn send_http(d: Destination, url: str, items: [Due]) needs { sql.Db, std.sys.Clock, http.Client } fails { sql.Error } {
+    for item in items {
+        if std.tasks.scope_cancelled() { return }
+        let outcome: Outcome = try {
+            let req = http.ClientRequest.post(url)
+                .with_bytes_body(item.body.clone())
+                .with_header("Content-Type", "application/hl7-v2; charset=utf-8")?
+                .with_header("Idempotency-Key", "hemowire-${item.id}")?
+                .with_timeout(http.ClientTimeout { total_ms: 30_000 })
+            read_status(http.Client.execute(req)?.status)
+        } catch {
+            http.ClientError.Request { kind, .. } => .Retry("could not reach the receiver: $kind"),
+            http.ClientError.Response { status, .. } => .Retry("could not read the receiver's HTTP $status answer"),
+            e => .Retry("could not build the request: $e"),
+        }
+        if !settle(d, item, outcome)? { return }
+    }
+}
+
+/// The name repeats on a retry, so a crash between writing and recording cannot make two files.
+pub fn file_name(channel: str, message_id: i64) -> str { "$channel-$message_id.hl7" }
+
+priv fn send_file(channel: str, d: Destination, folder: str, items: [Due]) needs { sql.Db, std.sys.Clock, std.sys.Fs } fails { sql.Error } {
+    for item in items {
+        if std.tasks.scope_cancelled() { return }
+        let outcome: Outcome = try {
+            std.sys.Fs.write_durable(std.path.join(folder, file_name(channel, item.message_id)), item.body, .Ordered)?
+            .Delivered
+        } catch {
+            std.sys.IoError { kind, .. } => .Retry("could not write the file: $kind"),
+        }
+        if !settle(d, item, outcome)? { return }
+    }
+}
+
+/// Sends what is due now. Returns how many messages it looked at.
+pub fn deliver_once(channel: str, d: Destination) -> u64 needs { sql.Db, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, http.Client } fails { sql.Error } {
+    let items = due(channel, d.name, now_ms(), BATCH)?
+    if items.is_empty() { return 0 }
+    match d.target {
+        .File(folder) => send_file(channel, d, folder, items)?,
+        .Http(url) => send_http(d, url, items)?,
+        .Mllp(address) => send_mllp(d, address, items)?,
+    }
+    items.len()
+}
+
+/// Delivers for one destination until the surrounding scope is cancelled.
+pub fn deliver_for(channel: str, d: Destination) needs { sql.Db, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Stdio, std.tasks.Tasks, http.Client } {
+    while !std.tasks.scope_cancelled() {
+        let sent: u64 = deliver_once(channel, d) catch {
+            e => {
+                std.sys.Stdio.eprintln("$channel/${d.name}: queue problem: $e")
+                0
+            },
+        }
+        if sent == 0 { std.tasks.sleep(std.time.millis(IDLE_POLL_MS)) catch { std.tasks.Cancelled { .. } => return } }
+    }
+}

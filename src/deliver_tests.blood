@@ -1,0 +1,34 @@
+// SPDX-License-Identifier: Apache-2.0
+namespace hemowire
+
+priv fn ack(code: str, about: str) -> Outcome {
+    read_ack("MSH|^~\\&|R||||2027||ACK|1|P|2.5.1\rMSA|$code|$about|DOE JANE not found\r", "C1")
+}
+
+test "only an accept code for this very message counts as delivered" {
+    assert ack("AA", "C1") == .Delivered
+    assert ack("CA", "C1") == .Delivered
+    assert ack("AA", "C2") is .Retry(_)
+    assert ack("AE", "C1") is .Retry(_)
+    assert ack("AR", "C1") is .Refused(_)
+    assert ack("", "C1") is .Retry(_)
+    assert read_ack("nonsense", "C1") is .Retry(_)
+}
+
+test "a receiver's own words are never kept, since they may name a patient" {
+    assert ack("AR", "C1") == .Refused("the receiver rejected the message (AR)")
+}
+
+test "http answers are sorted into done, later and never" {
+    assert read_status(204) == .Delivered
+    assert read_status(503) is .Retry(_)
+    assert read_status(429) is .Retry(_)
+    assert read_status(302) is .Retry(_)
+    assert read_status(422) is .Refused(_)
+}
+
+test "waits double and stop at five minutes" {
+    assert backoff_ms(0) == 1000
+    assert backoff_ms(3) == 8000
+    assert backoff_ms(60) == 300_000
+}
