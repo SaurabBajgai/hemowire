@@ -1,0 +1,20 @@
+/// Hemowire: a small HL7 v2 interface engine.
+Package {
+    name: "hemowire"
+    version: "0.1.0"
+    src: "src"
+    entry: "hemowire.main"
+    deps: [
+        Dep { name: "hl7_v2", source: .Git { url: "https://github.com/Blood-Libs/hl7-v2.git", tag: "v0.1.0" } },
+        Dep { name: "toml", source: .Blood },
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] },
+        Dep { name: "tls", source: .Blood, caps: [.Fs] },
+        Dep { name: "sql", source: .Blood, caps: [.Clock] },
+        Dep { name: "sql.sqlite", source: .Blood, caps: [.Clock, .Fs, .Random, .Stdio] },
+    ]
+    grants: [
+        Grant { via: ["http", "schedule"], source: .Blood, caps: [.Clock] },
+        Grant { via: ["http", "tls.io"], source: .Blood, caps: [.Fs, .Net] },
+        Grant { via: ["sql.sqlite", "bsqlite"], source: .Blood, caps: [.Clock, .Fs, .Random, .Stdio] },
+    ]
+}

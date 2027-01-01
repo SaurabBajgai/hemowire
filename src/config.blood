@@ -1,0 +1,258 @@
+// SPDX-License-Identifier: Apache-2.0
+/// Reads and checks `hemowire.toml`. Every mistake is refused at start, never at the first message.
+namespace hemowire
+
+/// A problem in the configuration, worded for the person editing the file.
+@derive(Eq, Show)
+pub struct ConfigError {
+    pub message: str,
+}
+
+/// One edit applied to a message before it is delivered. Paths are 1-based, such as `PID-3.1`.
+@derive(Eq, Show)
+pub enum Transform {
+    Set { path: str, value: str },
+    Copy { from_path: str, path: str },
+    Clear(str),
+}
+
+/// Where a destination sends its messages.
+@derive(Eq, Show)
+pub enum Target {
+    /// A folder that gets one file per message.
+    File(str),
+    /// A URL that gets one `POST` per message.
+    Http(str),
+    /// An `ip:port` that speaks MLLP.
+    Mllp(str),
+}
+
+@derive(Eq, Show)
+pub struct Destination {
+    pub name: str,
+    pub target: Target,
+    /// Tries before a message is parked as failed.
+    pub max_attempts: i64,
+}
+
+@derive(Eq, Show)
+pub struct Channel {
+    pub name: str,
+    pub listen: str,
+    /// Accepted `MSH-9` types, such as `ADT^A01` or `ORU`. Empty accepts all.
+    pub accept: Vec<str>,
+    pub transforms: Vec<Transform>,
+    pub destinations: Vec<Destination>,
+}
+
+@derive(Eq, Show)
+pub struct Config {
+    pub database: str,
+    pub web_port: u16,
+    pub channels: Vec<Channel>,
+}
+
+const DEFAULT_ATTEMPTS: i64 = 10
+const DEFAULT_WEB_PORT: i64 = 8475
+
+priv fn bad(message: str) -> ConfigError { ConfigError { message: message.clone() } }
+
+/// Refuses keys this version does not know, so a typo cannot silently drop a filter.
+priv fn only_keys(table: toml.Value, allowed: [str], place: str) fails { ConfigError } {
+    match table {
+        .Table(entries) => {
+            for e in entries {
+                let known = false
+                for a in allowed {
+                    if a == e.key { known = true }
+                }
+                if !known { fail bad("$place: unknown key '${e.key}'") }
+            }
+        },
+        _ => fail bad("$place must be a table"),
+    }
+}
+
+priv fn need_str(table: toml.Value, key: str, place: str) -> str fails { ConfigError } {
+    let .Some(text) = table.get_str(key) else { fail bad("$place: '$key' must be set to text") }
+    if text.trim().is_empty() { fail bad("$place: '$key' is empty") }
+    text
+}
+
+priv fn int_or(table: toml.Value, key: str, fallback: i64, place: str) -> i64 fails { ConfigError } {
+    if table.get(key) is .None { return fallback }
+    let .Some(n) = table.get_int(key) else { fail bad("$place: '$key' must be a whole number") }
+    n
+}
+
+priv fn tables(table: toml.Value, key: str, place: str) -> Vec<toml.Value> fails { ConfigError } {
+    if table.get(key) is .None { return [] }
+    let .Some(items) = table.get_array(key) else { fail bad("$place: '$key' must be a list, written [[...]]") }
+    items
+}
+
+/// Names end up in file names and URLs, so they stay plain.
+priv fn check_name(name: str, place: str) fails { ConfigError } {
+    if name.len() > 64 { fail bad("$place: name is longer than 64 characters") }
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        let plain = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_'
+        if !plain { fail bad("$place: name '$name' may only use letters, digits, '-' and '_'") }
+    }
+}
+
+/// True for an address that never leaves this machine.
+pub fn is_loopback(addr: std.sys.SocketAddr) -> bool {
+    let text = addr.text()
+    text.starts_with("127.") || text.starts_with("[::1]")
+}
+
+priv fn check_addr(text: str, allow_remote: bool, place: str) fails { ConfigError } {
+    let addr = std.sys.SocketAddr.parse(text) catch {
+        _ => fail bad("$place: '$text' is not an ip:port address"),
+    }
+    if !allow_remote && !is_loopback(addr) {
+        fail bad("$place: '$text' is not on this machine. MLLP and HTTP here are not encrypted; see docs/configuration.md before setting allow_remote_plaintext")
+    }
+}
+
+priv fn check_url(url: str, allow_remote: bool, place: str) fails { ConfigError } {
+    if url.starts_with("https://") {
+        fail bad("$place: https is not supported yet. Send to a local TLS proxy over http://127.0.0.1")
+    }
+    if !url.starts_with("http://") { fail bad("$place: '$url' must start with http://") }
+    let rest: str = url[7..].clone()
+    let end = rest.find("/") ?? rest.len()
+    let host: str = rest[0..end].clone()
+    if host.is_empty() { fail bad("$place: '$url' has no host") }
+    if host.contains("@") { fail bad("$place: put no user name or password in a URL") }
+    let name: str = host[0..(host.find(":") ?? host.len())].clone()
+    if !allow_remote && name != "127.0.0.1" && name != "localhost" {
+        fail bad("$place: '$host' is not on this machine. Plain http is not encrypted; see docs/configuration.md before setting allow_remote_plaintext")
+    }
+}
+
+priv fn check_path(path: str, place: str) fails { ConfigError } {
+    let q = hl7_v2.parse_query_path(path) catch {
+        _ => fail bad("$place: '$path' is not a field path such as PID-5.1"),
+    }
+    // A huge index would make one line of configuration allocate without bound.
+    if q.field > 512 || (q.repetition ?? 1) > 512 || (q.component ?? 1) > 512 || (q.subcomponent ?? 1) > 512 {
+        fail bad("$place: '$path' has an index above 512")
+    }
+}
+
+priv fn check_target_path(path: str, place: str) fails { ConfigError } {
+    check_path(path, place)?
+    for fixed in ["MSH-1", "MSH-2", "MSH-9", "MSH-10"] {
+        if path == fixed || path.starts_with("$fixed.") || path.starts_with("$fixed(") {
+            fail bad("$place: '$path' cannot be changed, because parsing and acknowledgements depend on it")
+        }
+    }
+    if path.starts_with("MSH[") { fail bad("$place: write MSH paths without an index") }
+}
+
+priv fn read_transform(table: toml.Value, place: str) -> Transform fails { ConfigError } {
+    only_keys(table, ["action", "path", "value", "from"], place)?
+    let path = need_str(table, "path", place)?
+    check_target_path(path, place)?
+    match need_str(table, "action", place)? {
+        "set" => {
+            let .Some(value) = table.get_str("value") else { fail bad("$place: 'set' needs a 'value'") }
+            .Set { path, value }
+        },
+        "copy" => {
+            let from_path = need_str(table, "from", place)?
+            check_path(from_path, place)?
+            .Copy { from_path, path }
+        },
+        "clear" => .Clear(path),
+        other => fail bad("$place: unknown action '$other' (use set, copy or clear)"),
+    }
+}
+
+priv fn read_destination(table: toml.Value, allow_remote: bool, place: str) -> Destination fails { ConfigError } {
+    only_keys(table, ["name", "type", "path", "url", "address", "max_attempts"], place)?
+    let name = need_str(table, "name", place)?
+    check_name(name, place)?
+    let target: Target = match need_str(table, "type", place)? {
+        "file" => .File(need_str(table, "path", place)?),
+        "http" => {
+            let url = need_str(table, "url", place)?
+            check_url(url, allow_remote, place)?
+            .Http(url)
+        },
+        "mllp" => {
+            let address = need_str(table, "address", place)?
+            check_addr(address, allow_remote, place)?
+            .Mllp(address)
+        },
+        other => fail bad("$place: unknown type '$other' (use file, http or mllp)"),
+    }
+    let max_attempts = int_or(table, "max_attempts", DEFAULT_ATTEMPTS, place)?
+    if max_attempts < 1 { fail bad("$place: max_attempts must be at least 1") }
+    Destination { name, target, max_attempts }
+}
+
+priv fn read_channel(table: toml.Value, allow_remote: bool, number: u64) -> Channel fails { ConfigError } {
+    let name = need_str(table, "name", "channel $number")?
+    let place = "channel '$name'"
+    only_keys(table, ["name", "listen", "accept", "transform", "destination"], place)?
+    check_name(name, place)?
+    let listen = need_str(table, "listen", place)?
+    check_addr(listen, allow_remote, place)?
+
+    let accept: Vec<str> = []
+    if table.get("accept") is .Some(_) {
+        let .Some(items) = table.get_array("accept") else { fail bad("$place: 'accept' must be a list") }
+        for item in items {
+            match item {
+                .Str(v) => accept.push(v.clone()),
+                _ => fail bad("$place: 'accept' must list text such as \"ADT^A01\""),
+            }
+        }
+        if accept.is_empty() { fail bad("$place: 'accept' is empty; remove it to accept every type") }
+    }
+
+    let transforms: Vec<Transform> = []
+    for t in tables(table, "transform", place)? {
+        transforms.push(read_transform(t, "$place, transform ${transforms.len() + 1}")?)
+    }
+    let destinations: Vec<Destination> = []
+    for d in tables(table, "destination", place)? {
+        let made = read_destination(d, allow_remote, "$place, destination ${destinations.len() + 1}")?
+        for other in destinations {
+            if other.name == made.name { fail bad("$place: two destinations are called '${made.name}'") }
+        }
+        destinations.push(made)
+    }
+    if destinations.is_empty() { fail bad("$place: add at least one [[channel.destination]]") }
+    Channel { name, listen, accept, transforms, destinations }
+}
+
+/// Parses and checks a whole configuration file.
+pub fn parse_config(text: str) -> Config fails { ConfigError } {
+    let doc = toml.parse(text) catch {
+        e => fail bad("line ${e.line}, column ${e.col}: ${e.msg}"),
+    }
+    only_keys(doc, ["database", "web_port", "allow_remote_plaintext", "channel"], "top level")?
+    let allow_remote = false
+    if doc.get("allow_remote_plaintext") is .Some(_) {
+        let .Some(given) = doc.get_bool("allow_remote_plaintext") else { fail bad("allow_remote_plaintext must be true or false") }
+        allow_remote = given
+    }
+    let port = int_or(doc, "web_port", DEFAULT_WEB_PORT, "top level")?
+    if port < 1 || port > 65535 { fail bad("web_port must be 1 to 65535") }
+
+    let channels: Vec<Channel> = []
+    for t in tables(doc, "channel", "top level")? {
+        let made = read_channel(t, allow_remote, channels.len() + 1)?
+        for other in channels {
+            if other.name == made.name { fail bad("two channels are called '${made.name}'") }
+            if other.listen == made.listen { fail bad("channels '${other.name}' and '${made.name}' both listen on ${made.listen}") }
+        }
+        channels.push(made)
+    }
+    if channels.is_empty() { fail bad("add at least one [[channel]]") }
+    Config { database: need_str(doc, "database", "top level")?, web_port: port.to_u16(), channels }
+}

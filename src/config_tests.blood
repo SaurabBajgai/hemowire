@@ -1,0 +1,65 @@
+// SPDX-License-Identifier: Apache-2.0
+namespace hemowire
+
+priv fn sample(extra: str) -> str {
+    """
+    database = "data/h.db"
+    $extra
+    [[channel]]
+    name = "labs"
+    listen = "127.0.0.1:2575"
+    accept = ["ORU^R01"]
+    [[channel.transform]]
+    action = "set"
+    path = "MSH-5"
+    value = "EHR"
+    [[channel.destination]]
+    name = "archive"
+    type = "file"
+    path = "out"
+    """
+}
+
+priv fn refusal(text: str) -> str {
+    try {
+        let _ = parse_config(text)?
+        ""
+    } catch {
+        e => e.message,
+    }
+}
+
+test "a complete file is read with defaults filled in" {
+    let c = parse_config(sample(""))?
+    assert c.web_port == 8475
+    assert c.channels.len() == 1
+    assert c.channels[0].accept == ["ORU^R01"]
+    assert c.channels[0].transforms == [Transform.Set { path: "MSH-5", value: "EHR" }]
+    assert c.channels[0].destinations[0].target == Target.File("out")
+    assert c.channels[0].destinations[0].max_attempts == 10
+}
+
+test "a misspelt key is refused instead of ignored" {
+    assert refusal(sample("").replace("accept =", "acept =")).contains("unknown key 'acept'")
+}
+
+test "a listener outside this machine needs an explicit opt-in" {
+    let open = sample("").replace("127.0.0.1:2575", "0.0.0.0:2575")
+    assert refusal(open).contains("not encrypted")
+    assert refusal(sample("allow_remote_plaintext = true").replace("127.0.0.1:2575", "0.0.0.0:2575")) == ""
+}
+
+test "a remote or https url is refused by default" {
+    let http = sample("").replace("type = \"file\"", "type = \"http\"")
+    assert refusal(http.replace("path = \"out\"", "url = \"http://ehr.example/in\"")).contains("not encrypted")
+    assert refusal(http.replace("path = \"out\"", "url = \"http://127.0.0.1.evil.example/in\"")).contains("not encrypted")
+    assert refusal(http.replace("path = \"out\"", "url = \"https://ehr.example/in\"")).contains("https is not supported")
+    assert refusal(http.replace("path = \"out\"", "url = \"http://localhost:9000/in\"")) == ""
+}
+
+test "header fields the engine relies on cannot be rewritten" {
+    assert refusal(sample("").replace("MSH-5", "MSH-10")).contains("cannot be changed")
+    assert refusal(sample("").replace("MSH-5", "MSH-9.2")).contains("cannot be changed")
+    assert refusal(sample("").replace("MSH-5", "PID-999999")).contains("above 512")
+    assert refusal(sample("").replace("MSH-5", "banana")).contains("not a field path")
+}
