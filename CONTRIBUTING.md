@@ -43,6 +43,8 @@ Work in a fork and open a pull request against `main`. It is merged when:
 - the checks pass on macOS and Linux, and every commit is signed off
 - every review comment is settled
 
+GitHub does not let people approve their own pull requests. While there is only one code owner, they merge their own changes without that approval, still through a pull request and after the checks pass. This exception ends when a second code owner joins.
+
 ## Versions
 
 Versions follow [Semantic Versioning](https://semver.org). Before 1.0, a minor version may break things, and the changelog says so.
